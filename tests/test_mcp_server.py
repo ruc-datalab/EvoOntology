@@ -1,5 +1,6 @@
 """Protocol checks for the dependency-free semantic MCP server."""
 
+import io
 import json
 import os
 import subprocess
@@ -9,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from evoontology import SemanticStore
+from evoontology.runtime.mcp_server import SemanticMCPServer
 
 
 def test_stdio_mcp_initialize_and_list_tools(tmp_path):
@@ -90,6 +92,35 @@ def test_parse_error_reports_null_id_and_keeps_serving(tmp_path):
     assert responses[0]["id"] is None
     assert responses[0]["error"]["code"] == -32700
     assert responses[1] == {"jsonrpc": "2.0", "id": 7, "result": {}}
+
+
+def test_internal_key_error_is_an_internal_error_not_method_not_found(tmp_path, monkeypatch, capsys):
+    """A KeyError raised while serving a known method must not read as an unknown method."""
+    workspace = tmp_path / ".evoontology"
+    families = ("terms", "mappings", "relations", "constraints", "evidence")
+    SemanticStore.save_version(workspace, "ontology_v0", {family: [] for family in families})
+    SemanticStore.set_active(workspace, "ontology_v0")
+    server = SemanticMCPServer(str(workspace))
+
+    # After the server starts, activate a version whose term has no id: loading
+    # it for resources/read raises KeyError("id").
+    broken = {family: [] for family in families}
+    broken["terms"] = [{"name": "Revenue"}]
+    SemanticStore.save_version(workspace, "ontology_v1", broken)
+    SemanticStore.set_active(workspace, "ontology_v1")
+
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "resources/read",
+         "params": {"uri": "evo-semantic://session-manifest"}},
+        {"jsonrpc": "2.0", "id": 2, "method": "no/such/method"},
+    ]
+    monkeypatch.setattr(sys, "stdin", io.StringIO("".join(json.dumps(r) + "\n" for r in requests)))
+    server.run()
+    responses = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+
+    assert [r["id"] for r in responses] == [1, 2]
+    assert responses[0]["error"]["code"] == -32603
+    assert responses[1]["error"] == {"code": -32601, "message": "Method not found: no/such/method"}
 
 
 def test_chinese_arguments_survive_non_utf8_host_locale(tmp_path):
