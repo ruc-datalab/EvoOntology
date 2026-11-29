@@ -1,21 +1,14 @@
 """BIRD trajectories record the semantic version the agent actually used."""
 
 import asyncio
-import json
 import sqlite3
 import sys
 import types
-from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-BIRD_DIR = REPO_ROOT / "benchmarks" / "bird"
-for path in (REPO_ROOT, BIRD_DIR):
-    if str(path) not in sys.path:
-        sys.path.insert(0, str(path))
-
-from evoontology import SemanticStore  # noqa: E402
+from benchmarks.bird.trajectory_recorder import record_trajectory
+from evoontology import SemanticStore, TrajectoryStore
 
 _EMPTY = {"terms": [], "mappings": [], "relations": [], "constraints": [], "evidence": []}
 
@@ -28,29 +21,37 @@ def _workspace(tmp_path):
     return store
 
 
-def test_record_trajectory_uses_the_given_version(tmp_path):
-    from trajectory_recorder import record_trajectory
-
+def test_batch_trajectories_are_kept_per_version(tmp_path):
     store = _workspace(tmp_path)
-    task_id = record_trajectory(
-        str(store), db_id="db", question="How many?", question_id=7,
-        split="train", messages=[], ontology_version="candidate_r1",
+    trajectories = TrajectoryStore(store)
+    question = {"db_id": "db", "question": "How many?", "question_id": 7, "messages": []}
+    parent = record_trajectory(str(store), **question, final_answer="parent")
+    candidate = record_trajectory(
+        str(store), **question, ontology_version="candidate_r1", final_answer="candidate",
     )
-    record = json.loads((store / "trajectories" / f"{task_id}.json").read_text())
-    assert record["ontology_version"] == "candidate_r1"
-    # Without an explicit version the active version is still recorded.
-    task_id = record_trajectory(str(store), db_id="db", question="Other?", messages=[])
-    record = json.loads((store / "trajectories" / f"{task_id}.json").read_text())
-    assert record["ontology_version"] == "ontology_v0"
+    assert candidate != parent
+    assert record_trajectory(
+        str(store), **question, ontology_version="candidate_r1", final_answer="updated",
+    ) == candidate
+    assert trajectories.load(parent)["ontology_version"] == "ontology_v0"
+    assert trajectories.load(parent)["final_answer"] == "parent"
+    assert trajectories.load(candidate)["ontology_version"] == "candidate_r1"
+    assert trajectories.load(candidate)["final_answer"] == "updated"
+    assert len(trajectories.list_since()) == 2
+
+    single_args = {"db_id": "db", "question": "How many?", "messages": []}
+    assert record_trajectory(str(store), **single_args) != record_trajectory(str(store), **single_args)
 
 
-def test_evaluation_trajectory_records_the_evaluated_version(tmp_path, monkeypatch):
-    pytest.importorskip("dotenv")
-    pytest.importorskip("yaml")
+@pytest.mark.parametrize("explicit", [True, False])
+def test_evaluation_records_the_version_used_at_start(tmp_path, monkeypatch, explicit):
     from benchmarks.bird import run_evaluation
     from benchmarks.bird.config import ExperimentConfig
+    from benchmarks.bird.tceo.runtime import BIRDSemanticLayer
 
     store = _workspace(tmp_path)
+    (store / "manifest.md").write_text("Ontology layer version: stale", encoding="utf-8")
+    expected = "candidate_r1" if explicit else "ontology_v0"
     db_dir = tmp_path / "dbs"
     (db_dir / "db").mkdir(parents=True)
     conn = sqlite3.connect(db_dir / "db" / "db.sqlite")
@@ -64,7 +65,10 @@ def test_evaluation_trajectory_records_the_evaluated_version(tmp_path, monkeypat
 
     class FakeClient:
         async def connect_to_servers(self, configs):
-            pass
+            args = configs[0]["args"]
+            assert args[args.index("--version") + 1] == expected
+            assert args[args.index("--store") + 1] == str(store)
+            assert BIRDSemanticLayer(str(store), version=expected).version == expected
 
         async def close(self):
             pass
@@ -80,30 +84,30 @@ def test_evaluation_trajectory_records_the_evaluated_version(tmp_path, monkeypat
             return self.session
 
         async def run(self):
-            pass
+            if not explicit:
+                SemanticStore.set_active(store, "candidate_r1")
+                raise RuntimeError("task failed")
 
         def export_trace(self):
             return {"messages": []}
-
-    class FakeRuntime:
-        def __init__(self, store_path, version=""):
-            pass
-
-        def manifest(self, db_id=""):
-            return ""
 
     config = ExperimentConfig()
     config.condition = "semantic"
     config.semantic.enabled = True
     config.semantic.store_path = str(store)
-    config.semantic.version = "candidate_r1"  # --semantic-version candidate_r1
+    config.semantic.version = "candidate_r1" if explicit else ""
+    config.mcp_servers = [{
+        "name": "semantic", "module": "tool_server.semantic_mcp",
+        "args": ["--store", "other_workspace", "--version", "stale_version"],
+    }]
 
     question = {"question_id": 7, "question": "How many?", "SQL": "SELECT a FROM t"}
     result, _ = asyncio.run(run_evaluation.run_single_question(
-        question, config, "db", {}, FakeClient, FakeAgent, FakeRuntime,
+        question, config, "db", {}, FakeClient, FakeAgent, BIRDSemanticLayer,
         record_trajectories=True, split="train",
     ))
-    assert not result.error
-    record = json.loads((store / "trajectories" / "db_7.json").read_text())
-    assert record["ontology_version"] == "candidate_r1"
-    assert SemanticStore.active_version(store) == "ontology_v0"
+    record, = TrajectoryStore(store).list_since()
+    assert record["ontology_version"] == expected
+    assert record["task_status"] == ("completed" if explicit else "failed")
+    assert result.error == ("" if explicit else "task failed")
+    assert SemanticStore.active_version(store) == ("ontology_v0" if explicit else "candidate_r1")
