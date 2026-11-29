@@ -205,7 +205,7 @@ async def run_single_question(question_data: dict, config: ExperimentConfig,
             trace = agent.export_trace()
 
         if record_trajectories and config.semantic.enabled and trace:
-            from trajectory_recorder import record_trajectory
+            from benchmarks.bird.trajectory_recorder import record_trajectory
 
             record_trajectory(
                 semantic_store_path,
@@ -216,6 +216,7 @@ async def run_single_question(question_data: dict, config: ExperimentConfig,
                 messages=trace.get("messages", []),
                 final_answer=pred_sql,
                 task_status="completed",
+                ontology_version=semantic_version,
             )
 
         return (EvalResult(
@@ -234,7 +235,7 @@ async def run_single_question(question_data: dict, config: ExperimentConfig,
                 pass
         if record_trajectories and config.semantic.enabled and trace:
             try:
-                from trajectory_recorder import record_trajectory
+                from benchmarks.bird.trajectory_recorder import record_trajectory
 
                 record_trajectory(
                     semantic_store_path,
@@ -246,6 +247,7 @@ async def run_single_question(question_data: dict, config: ExperimentConfig,
                     final_answer="",
                     task_status="failed",
                     errors=[str(e)],
+                    ontology_version=semantic_version,
                 )
             except Exception:
                 pass

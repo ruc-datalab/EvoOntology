@@ -16,10 +16,10 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))          # benchmarks/bird
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))      # project root -> evoontology package
 
-from config import SEMANTIC_LAYER_DIR, ExperimentConfig
+from benchmarks.bird.config import ExperimentConfig
+from benchmarks.bird.run_context import build_mcp_configs, semantic_store
 
 
 async def main():
@@ -47,12 +47,33 @@ async def main():
         config.semantic.version = args.semantic_version
 
 
+    db_id = args.db_id or Path(args.db_path).stem
+    store_path = ""
+    semantic_version = ""
+    semantic_manifest = ""
+    if config.semantic.enabled:
+        from benchmarks.bird.tceo.runtime import BIRDSemanticLayer
+
+        store_path = semantic_store(config, db_id)
+        try:
+            layer = BIRDSemanticLayer(store_path, version=config.semantic.version)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        semantic_version = layer.version
+        semantic_manifest = layer.manifest(db_id=db_id)
+        print(f"Ontology layer loaded: {store_path}")
+        print(f"  {layer.loader.stats()}")
+    elif config.semantic.version:
+        parser.error("A semantic version requires an enabled semantic layer")
+
+    mcp_configs = build_mcp_configs(config, db_id, args.db_path, store_path, semantic_version)
+
     provider = args.llm_provider or config.agent.provider
     model = args.model or config.agent.model
     temperature = args.temperature if args.temperature >= 0 else config.agent.temperature
 
 
-    from agent.llm_providers import create_llm_provider
+    from benchmarks.bird.agent.llm_providers import create_llm_provider
     llm = create_llm_provider(
         provider,
         model=model,
@@ -62,55 +83,7 @@ async def main():
     )
     print(f"LLM: {llm.get_provider_name()}")
 
-
-    db_id = args.db_id or Path(args.db_path).stem
-
-    mcp_configs = []
-    for s in config.mcp_servers:
-        server_args = list(s.get("args", []))
-
-        for i, val in enumerate(server_args):
-            if val == "" or val is None:
-                if i > 0 and server_args[i - 1] == "--db-path":
-                    server_args[i] = args.db_path
-                elif i > 0 and server_args[i - 1] == "--store":
-                    store_path = config.semantic.store_path or str(
-                        SEMANTIC_LAYER_DIR / db_id
-                    )
-                    server_args[i] = store_path
-                elif i > 0 and server_args[i - 1] == "--db-id":
-                    server_args[i] = db_id
-                elif i > 0 and server_args[i - 1] == "--version":
-                    server_args[i] = config.semantic.version
-        if (str(s.get("module", "")).endswith(("semantic_mcp", "sqlite_mcp"))
-                and config.semantic.version and "--version" not in server_args):
-            server_args.extend(["--version", config.semantic.version])
-
-        mcp_configs.append({
-            "name": s["name"],
-            "module": s.get("module", ""),
-            "args": server_args,
-            "description": s.get("description", ""),
-        })
-
-
-    semantic_manifest = ""
-    if config.semantic.enabled:
-        store_path = config.semantic.store_path or str(SEMANTIC_LAYER_DIR / db_id)
-        try:
-            from tceo.runtime import BIRDSemanticLayer
-            layer = BIRDSemanticLayer(store_path, version=config.semantic.version)
-            semantic_manifest = layer.manifest(db_id=db_id)
-            print(f"Ontology layer loaded: {store_path}")
-            print(f"  {layer.loader.stats()}")
-        except FileNotFoundError:
-            print(f"⚠ Ontology-layer directory does not exist: {store_path}")
-            print("  Running as the baseline without semantic tools")
-        except Exception as e:
-            print(f"⚠ Failed to load the ontology layer: {e}")
-
-
-    from tool_server.mcp_client import MCPClientManager
+    from benchmarks.bird.tool_server.mcp_client import MCPClientManager
     mcp_client = MCPClientManager()
     ok = await mcp_client.connect_to_servers(mcp_configs)
     if not ok:
@@ -118,7 +91,7 @@ async def main():
         return
 
 
-    from agent.data_agent import BIRDReActAgent
+    from benchmarks.bird.agent.data_agent import BIRDReActAgent
     agent = BIRDReActAgent(
         llm_provider=llm,
         mcp_client=mcp_client,
@@ -148,7 +121,7 @@ async def main():
 
         if session.pred_sql:
             try:
-                from tool_server.sqlite_mcp import SQLiteMCPServer
+                from benchmarks.bird.tool_server.sqlite_mcp import SQLiteMCPServer
                 sqlite = SQLiteMCPServer(args.db_path)
                 result = sqlite._execute_query(session.pred_sql)
                 print(f"\nExecution result: {json.dumps(result, ensure_ascii=False, default=str)[:300]}")
@@ -156,9 +129,8 @@ async def main():
                 print(f"\nExecution failed: {e}")
 
         if config.semantic.enabled:
-            from trajectory_recorder import record_trajectory
+            from benchmarks.bird.trajectory_recorder import record_trajectory
 
-            store_path = config.semantic.store_path or str(SEMANTIC_LAYER_DIR / db_id)
             record_trajectory(
                 store_path,
                 db_id=db_id,
@@ -167,6 +139,7 @@ async def main():
                 messages=agent.export_trace().get("messages", []),
                 final_answer=session.pred_sql,
                 task_status="completed",
+                ontology_version=semantic_version,
             )
 
     finally:
