@@ -114,9 +114,12 @@ def validate(
 
     for obj_id, item in raw.get("terms.json", {}).items():
         _check_refs(item.get("evidence"), label=f"term {obj_id}", allowed=evidence_ids)
+    # References are read with the same field-name fallbacks the record
+    # models use when loading (ontology/models.py), so a reference spelled
+    # with an alternative name is checked rather than skipped.
     for obj_id, item in raw.get("relations.json", {}).items():
-        for end in ("source", "target"):
-            ref = item.get(end)
+        for end, alias in (("source", "from_term"), ("target", "to_term")):
+            ref = item.get(end, item.get(alias))
             if ref and ref not in term_ids:
                 errors.append(f"relation {obj_id}: unresolved {end} {ref!r}")
         _check_refs(item.get("evidence"), label=f"relation {obj_id}", allowed=evidence_ids)
@@ -132,12 +135,12 @@ def validate(
         return item.get("evidence", [])
 
     for obj_id, item in raw.get("mappings.json", {}).items():
-        term_ref = item.get("term_id")
+        term_ref = item.get("term_id", item.get("target_term"))
         if term_ref and term_ref not in term_ids:
             errors.append(f"mapping {obj_id}: unresolved term_id {term_ref!r}")
         _check_refs(_mapping_evidence(item), label=f"mapping {obj_id}", allowed=evidence_ids)
     for obj_id, item in raw.get("constraints.json", {}).items():
-        target = item.get("target")
+        target = item.get("target", item.get("term_id"))
         if target and target not in term_ids and target not in mapping_ids:
             errors.append(f"constraint {obj_id}: unresolved target {target!r}")
         _check_refs(item.get("evidence"), label=f"constraint {obj_id}", allowed=evidence_ids)
