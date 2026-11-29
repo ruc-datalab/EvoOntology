@@ -48,6 +48,10 @@ def force_utf8_stdio() -> None:
             pass
 
 
+class MethodNotFound(Exception):
+    """Raised by ``dispatch`` for a JSON-RPC method the server does not serve."""
+
+
 class SemanticMCPServer:
     """Serve the two semantic tools over newline-delimited JSON-RPC."""
 
@@ -140,7 +144,7 @@ class SemanticMCPServer:
             }
         if method == "shutdown":
             return None
-        raise KeyError(method)
+        raise MethodNotFound(method)
 
     @staticmethod
     def _write(response: Dict[str, Any]) -> None:
@@ -183,7 +187,10 @@ class SemanticMCPServer:
                     "id": None,
                     "error": {"code": PARSE_ERROR, "message": f"Parse error: {exc}"},
                 }
-            except KeyError as exc:
+            except MethodNotFound as exc:
+                # Only an unknown method is "Method not found". A KeyError
+                # raised while serving a known method, such as loading a
+                # record without an id, is an internal error.
                 missing = exc.args[0] if exc.args else ""
                 response = {
                     "jsonrpc": "2.0",
