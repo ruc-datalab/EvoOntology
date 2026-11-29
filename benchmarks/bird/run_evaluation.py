@@ -29,10 +29,10 @@ from benchmarks.bird.agent.models import EvalResult
 from benchmarks.bird.config import (
     DB_DIR,
     RESULTS_DIR,
-    SEMANTIC_LAYER_DIR,
     ExperimentConfig,
     get_dataset_config,
 )
+from benchmarks.bird.run_context import build_mcp_configs, pin_version, semantic_store
 
 VES_EVAL_RUNS = 4
 # Scoring is synchronous. This limit applies to each SQLite statement separately
@@ -141,7 +141,8 @@ async def run_single_question(question_data: dict, config: ExperimentConfig,
                               save_traces: bool = False,
                               record_trajectories: bool = False,
                               split: str = "",
-                              gold_lookup: dict | None = None) -> tuple:
+                              gold_lookup: dict | None = None,
+                              semantic_version: str = "") -> tuple:
     """Run single question."""
     question_id = question_data["question_id"]
     question = question_data["question"]
@@ -161,49 +162,17 @@ async def run_single_question(question_data: dict, config: ExperimentConfig,
         ), None)
 
 
-    mcp_configs = []
     semantic_store_path = ""
-    if config.semantic.enabled:
-        semantic_store_path = config.semantic.store_path or str(
-            SEMANTIC_LAYER_DIR / db_id
-        )
-    semantic_version = config.semantic.version if config.semantic.enabled else ""
-    for s in config.mcp_servers:
-        server_args = list(s.get("args", []))
-        serves_semantics = str(s.get("module", "")).endswith(("semantic_mcp", "sqlite_mcp"))
-        for i, val in enumerate(server_args):
-            if val == "" or val is None:
-                if i > 0 and server_args[i - 1] == "--db-path":
-                    server_args[i] = db_path
-                elif i > 0 and server_args[i - 1] == "--store":
-                    server_args[i] = semantic_store_path
-                elif i > 0 and server_args[i - 1] == "--db-id":
-                    server_args[i] = db_id
-                elif i > 0 and server_args[i - 1] == "--semantic-store":
-                    server_args[i] = semantic_store_path if semantic_store_path else ""
-                elif i > 0 and server_args[i - 1] == "--version" and serves_semantics:
-                    server_args[i] = semantic_version
-        if serves_semantics and semantic_version and "--version" not in server_args:
-            server_args.extend(["--version", semantic_version])
-
-        mcp_configs.append({
-            "name": s["name"],
-            "module": s.get("module", ""),
-            "args": server_args,
-            "description": s.get("description", ""),
-        })
-
-
     semantic_manifest = ""
     if config.semantic.enabled:
-        store_path = config.semantic.store_path or str(SEMANTIC_LAYER_DIR / db_id)
-        if Path(store_path).exists():
-            try:
-                layer = runtime_class(store_path, version=config.semantic.version)
-                semantic_manifest = layer.manifest(db_id=db_id)
-            except Exception:
-                pass
+        semantic_store_path = semantic_store(config, db_id)
+        semantic_version = semantic_version or config.semantic.version
+        if not semantic_version:
+            semantic_version = pin_version(semantic_store_path, "")
+        layer = runtime_class(semantic_store_path, version=semantic_version)
+        semantic_manifest = layer.manifest(db_id=db_id)
 
+    mcp_configs = build_mcp_configs(config, db_id, db_path, semantic_store_path, semantic_version)
 
     from benchmarks.bird.agent.llm_providers import create_llm_provider
     llm = create_llm_provider(**llm_kwargs)
@@ -366,7 +335,7 @@ def _save_trace(trace: dict, traces_dir: Path, qid: str):
 
 
 def _flush_results(run_dir: Path, db_id: str, condition: str,
-                   model: str, db_results: list, all_results: list):
+                   model: str, db_results: list, all_results: list, run: dict):
     """Implement flush results."""
     db_dir = run_dir / db_id
     db_dir.mkdir(parents=True, exist_ok=True)
@@ -380,6 +349,7 @@ def _flush_results(run_dir: Path, db_id: str, condition: str,
     with open(run_dir / "all_results.json", "w", encoding="utf-8") as f:
         json.dump({
             "condition": condition, "model": model,
+            "run": run,
             "metrics": compute_metrics(all_results),
             "results": all_results,
         }, f, ensure_ascii=False, indent=2)
@@ -443,9 +413,41 @@ def _run_worker_subprocess(job_path: Path, result_path: Path, timeout: int,
         raise RuntimeError(f"Worker exited with code {process.returncode}")
 
 
+def _select_questions(split_dir: Path, db_ids: str, question_ids: str | None,
+                      limit: int) -> list[tuple[dict, str]]:
+    if not split_dir.is_dir():
+        raise ValueError(f"Split directory does not exist: {split_dir}")
+    allowed_dbs = set(db_ids.split(",")) if db_ids else None
+    requested = question_ids.split(",") if question_ids is not None else None
+    wanted = set(requested) if requested is not None else None
+    if requested is not None and ("" in wanted or len(wanted) != len(requested)):
+        raise ValueError("Requested BIRD question IDs must be non-empty and unique")
+
+    selected = []
+    for path in sorted(split_dir.glob("*.json")):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        db_id = data["db_id"]
+        if allowed_dbs is not None and db_id not in allowed_dbs:
+            continue
+        selected.extend(
+            (q, db_id) for q in data["questions"]
+            if wanted is None or str(q["question_id"]) in wanted
+        )
+    if limit:
+        selected = selected[:limit]
+    if not selected:
+        raise ValueError(f"No BIRD questions selected in {split_dir}")
+    ids = {str(q["question_id"]) for q, _ in selected}
+    if len(ids) != len(selected):
+        raise ValueError("Selected BIRD question IDs must be unique")
+    if wanted is not None and ids != wanted:
+        raise ValueError(f"Requested BIRD question IDs not selected: {sorted(wanted - ids)}")
+    return selected
+
+
 async def main():
     import argparse
-    parser = argparse.ArgumentParser(description="BIRD batch evaluation")
+    parser = argparse.ArgumentParser(description="BIRD batch evaluation", allow_abbrev=False)
     parser.add_argument("--config", required=True, help="YAML configuration file")
     parser.add_argument("--split-dir", default="",
                         help="Directory of per-database question JSONs to run "
@@ -455,6 +457,7 @@ async def main():
                         help="Dataset selection (minidev=500 questions, dev=1534 questions)")
     parser.add_argument("--output", default=str(RESULTS_DIR), help="Results output directory")
     parser.add_argument("--db-ids", default="", help="Comma-separated database IDs (default: all)")
+    parser.add_argument("--question-ids", help="Comma-separated BIRD question IDs")
     parser.add_argument("--limit", type=int, default=0, help="Limit the number of questions for debugging")
     parser.add_argument("--llm-provider", default="", help="LLM provider")
     parser.add_argument("--model", default="", help="Model name")
@@ -474,7 +477,9 @@ async def main():
     parser.add_argument("--semantic-version", default="",
                         help="Explicit semantic version to evaluate "
                              "(overrides semantic.version in the config)")
-    parser.add_argument("--resume", default="",
+    run_location = parser.add_mutually_exclusive_group()
+    run_location.add_argument("--run-dir", help="Write this evaluation to the given directory")
+    run_location.add_argument("--resume", default="",
                         help="Resume from a previous run directory and skip completed questions")
     args = parser.parse_args()
 
@@ -496,22 +501,41 @@ async def main():
     parallel = args.parallel if args.parallel is not None else 8
 
     ds_config = get_dataset_config(args.dataset)
-    split_dir = Path(args.split_dir) if args.split_dir else ds_config["split_dir"]
-    if not split_dir.exists():
-        print(f"❌ Split directory does not exist: {split_dir}")
-        return
+    split_dir = Path(args.split_dir or ds_config["split_dir"]).resolve()
+    try:
+        if args.limit < 0:
+            raise ValueError("--limit must be non-negative")
+        all_questions = _select_questions(split_dir, args.db_ids, args.question_ids, args.limit)
+        if config.semantic.version and not config.semantic.enabled:
+            raise ValueError("A semantic version requires an enabled semantic layer")
+        workspaces = {}
+        versions = {}
+        if config.semantic.enabled:
+            for db_id in dict.fromkeys(db for _, db in all_questions):
+                workspaces[db_id] = semantic_store(config, db_id)
+                versions[db_id] = pin_version(workspaces[db_id], config.semantic.version)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     split_name = split_dir.name
     print(f"Dataset: {args.dataset}")
 
-    test_files = sorted(split_dir.glob("*.json"))
-    if args.db_ids:
-        allowed = set(args.db_ids.split(","))
-        test_files = [f for f in test_files if f.stem in allowed]
+    run = {
+        "semantic_version": args.semantic_version or config.semantic.version,
+        "versions": versions,
+        "workspaces": workspaces,
+        "dataset": args.dataset,
+        "split_dir": str(split_dir),
+        "config": str(Path(args.config).resolve()),
+        "condition": config.condition,
+        "provider": llm_kwargs["provider_type"],
+        "model": llm_kwargs["model"],
+        "question_ids": sorted(str(q["question_id"]) for q, _ in all_questions),
+    }
 
     print(f"Configuration: {args.config}")
     print(f"Condition: {config.condition}")
     print(f"LLM: {llm_kwargs['provider_type']}/{llm_kwargs['model']}")
-    print(f"Question files: {len(test_files)} items")
+    print(f"Selected questions: {len(all_questions)}")
     print(f"Output: {args.output}")
     if args.verbose:
         print("Verbose: ON")
@@ -527,63 +551,50 @@ async def main():
     questions_file = ds_config.get("questions")
     if questions_file and Path(questions_file).exists():
         with open(questions_file, "r", encoding="utf-8") as f:
-            all_questions = json.load(f)
-        gold_lookup = {str(q["question_id"]): q.get("SQL", "") for q in all_questions}
+            gold_questions = json.load(f)
+        gold_lookup = {str(q["question_id"]): q.get("SQL", "") for q in gold_questions}
         print(f"Gold SQL lookup: {len(gold_lookup)} records")
 
 
-    completed_ids = set()
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    all_results = []
     if args.resume:
         run_dir = Path(args.resume).resolve()
-        if not run_dir.exists():
-            print(f"❌ Resume directory does not exist: {run_dir}")
-            return
         resume_file = run_dir / "all_results.json"
-        if resume_file.exists():
-            with open(resume_file, "r", encoding="utf-8") as f:
-                prev = json.load(f)
-            for r in prev.get("results", []):
-                if not r.get("error"):
-                    completed_ids.add(r["question_id"])
-            print(f"Resume: {len(completed_ids)} questions already completed successfully; skipping")
-        else:
-            print("[WARN] No all_results.json found in the resume directory; starting from scratch")
+        if not run_dir.is_dir():
+            parser.error(f"Resume directory does not exist: {run_dir}")
+        if resume_file.is_file():
+            previous = json.loads(resume_file.read_text(encoding="utf-8"))
+            if previous.get("run") != run:
+                parser.error("Resume run metadata does not match this evaluation")
+            all_results = [r for r in previous["results"] if not r.get("error")]
+    elif args.run_dir:
+        run_dir = Path(args.run_dir).resolve()
     else:
         run_dir = (Path(args.output) / config.condition / timestamp).resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
 
-    all_results = []
-    question_count = 0
-
-
-    if completed_ids and (run_dir / "all_results.json").exists():
-        with open(run_dir / "all_results.json", "r", encoding="utf-8") as f:
-            prev = json.load(f)
-        all_results = [r for r in prev.get("results", []) if not r.get("error")]
-        print(f"Loaded {len(all_results)} existing results")
+    completed_ids = {str(entry["question_id"]) for entry in all_results}
+    pending_by_db = {}
+    db_results_map = {}
+    for q, db_id in all_questions:
+        db_results_map.setdefault(db_id, [])
+        if str(q["question_id"]) not in completed_ids:
+            pending_by_db.setdefault(db_id, []).append(q)
+    for entry in all_results:
+        db_results_map[entry["db_id"]].append(entry)
 
     if parallel <= 1:
         # =====================================================================
 
         # =====================================================================
-        for test_file in test_files:
-            with open(test_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-
-            db_id = data["db_id"]
-            questions = data["questions"]
-            db_results = []
+        for db_id, questions in pending_by_db.items():
+            db_results = db_results_map[db_id]
             print(f"\n{'='*60}")
             print(f"[{db_id}] {len(questions)} questions")
 
             for i, q in enumerate(questions):
-                if args.limit and question_count >= args.limit:
-                    break
-
                 qid = q["question_id"]
-                if qid in completed_ids:
-                    continue
                 difficulty = q.get("difficulty", "?")
                 if args.verbose:
                     print(f"\n{'─'*50}")
@@ -608,6 +619,7 @@ async def main():
                                 record_trajectories=args.record_trajectories,
                                 split=split_name,
                                 gold_lookup=gold_lookup,
+                                semantic_version=versions.get(db_id, ""),
                             ),
                             timeout=args.timeout,
                         )
@@ -617,7 +629,7 @@ async def main():
                         if attempt == args.max_retries:
                             result = EvalResult(
                                 question_id=q["question_id"],
-                                db_id=q["db_id"],
+                                db_id=db_id,
                                 question=q["question"],
                                 difficulty=q.get("difficulty", "?"),
                                 condition=config.condition,
@@ -635,7 +647,7 @@ async def main():
                         if attempt == args.max_retries:
                             result = EvalResult(
                                 question_id=q["question_id"],
-                                db_id=q["db_id"],
+                                db_id=db_id,
                                 question=q["question"],
                                 difficulty=q.get("difficulty", "?"),
                                 condition=config.condition,
@@ -665,11 +677,7 @@ async def main():
                     _save_trace(trace, run_dir / db_id / "traces", qid)
 
                 _flush_results(run_dir, db_id, config.condition,
-                               llm_kwargs["model"], db_results, all_results)
-                question_count += 1
-
-            if args.limit and question_count >= args.limit:
-                break
+                               llm_kwargs["model"], db_results, all_results, run)
     else:
         # =====================================================================
 
@@ -680,30 +688,8 @@ async def main():
         if parallel > 8:
             print(f"[WARN] Concurrency {parallel} is high and may trigger API rate limits")
 
-        all_questions = []
-        db_results_map = {}
-        for test_file in test_files:
-            with open(test_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            db_id = data["db_id"]
-
-            db_results_map[db_id] = []
-            if completed_ids:
-                db_file = run_dir / db_id / "results.json"
-                if db_file.exists():
-                    with open(db_file, "r", encoding="utf-8") as f:
-                        prev_db = json.load(f)
-                    db_results_map[db_id] = [
-                        r for r in prev_db.get("results", []) if not r.get("error")
-                    ]
-            for q in data["questions"]:
-                if q["question_id"] in completed_ids:
-                    continue
-                all_questions.append((q, db_id))
-
-        if args.limit and args.limit < len(all_questions):
-            all_questions = all_questions[:args.limit]
-        total_questions = len(all_questions)
+        pending = [(q, db_id) for db_id, questions in pending_by_db.items() for q in questions]
+        total_questions = len(pending)
         print(f"\nParallel mode: {parallel} worker threads for {total_questions} questions\n")
 
         jobs_dir = run_dir / "worker_jobs"
@@ -729,7 +715,7 @@ async def main():
                 "save_traces": args.save_traces,
                 "record_trajectories": args.record_trajectories,
                 "split": split_name,
-                "semantic_version": config.semantic.version,
+                "semantic_version": versions.get(db_id, ""),
             }, ensure_ascii=False, indent=2), encoding="utf-8")
 
             payload = None
@@ -761,7 +747,7 @@ async def main():
         with ThreadPoolExecutor(max_workers=parallel) as executor:
             futures = {
                 executor.submit(_run_one, q, db_id): (q, db_id)
-                for q, db_id in all_questions
+                for q, db_id in pending
             }
             for done_count, future in enumerate(as_completed(futures), 1):
                 q, db_id = futures[future]
@@ -780,7 +766,7 @@ async def main():
                 if entry.get("error"):
                     print(f"    Error: {entry['error'][:100]}")
                 _flush_results(run_dir, db_id, config.condition,
-                               llm_kwargs["model"], db_results_map[db_id], all_results)
+                               llm_kwargs["model"], db_results_map[db_id], all_results, run)
                 if args.save_traces and trace:
                     _save_trace(trace, run_dir / db_id / "traces", entry["question_id"])
 
