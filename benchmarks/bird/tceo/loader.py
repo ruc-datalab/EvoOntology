@@ -43,7 +43,6 @@ class SemanticLayerLoader:
         self._load_relations()
         self._load_constraints()
         self._load_evidence()
-        self._load_manifest()
         self._loaded = True
 
     def _read_json(self, filename: str) -> list:
@@ -137,16 +136,6 @@ class SemanticLayerLoader:
                 confidence_level=item.get("confidence", item.get("confidence_level", "medium")),
             )
             self.evidence[evidence.id] = evidence
-
-    def _load_manifest(self):
-        manifest_path = self.store_path / "manifest.md"
-        if not manifest_path.exists():
-            return
-        content = manifest_path.read_text(encoding="utf-8")
-        for line in content.split("\n"):
-            if line.startswith("Ontology layer version:"):
-                self.version = line.split(":", 1)[1].strip()
-                break
 
     def get(self, semantic_id: str):
         for store in [self.terms, self.mappings, self.relations, self.constraints, self.evidence]:
