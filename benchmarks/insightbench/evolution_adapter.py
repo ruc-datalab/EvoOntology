@@ -15,6 +15,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Any, Dict, List, Optional
 
 IB_DIR = Path(__file__).resolve().parent
@@ -44,10 +45,15 @@ class InsightBenchEvolutionAdapter:
         output_hint: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run the flag batch for ``subject`` and summarize ``results.json``."""
-        output_dir = str(
+        base_dir = Path(
             output_hint or self.output_dir
             or IB_DIR / "results" / "evolution" / str(subject)
-        )
+        ).resolve()
+        base_dir.mkdir(parents=True, exist_ok=True)
+        # main.py reuses every successful flag result already in --output-dir,
+        # so a directory shared by two subjects would report the earlier
+        # subject's predictions. Give each evaluation its own directory.
+        output_dir = mkdtemp(prefix="run-", dir=base_dir)
         cmd = [
             self.python, str(IB_DIR / "main.py"), "run",
             "--ontology-layer",

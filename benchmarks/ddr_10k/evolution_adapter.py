@@ -14,6 +14,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import mkdtemp
 from typing import Any, Dict, List, Optional
 
 DDR_DIR = Path(__file__).resolve().parent
@@ -45,9 +46,19 @@ class DDREvolutionAdapter:
         output_hint: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Generate trajectories for ``subject`` (unless skipped), judge them."""
-        work_dir = Path(output_hint or (DDR_DIR / "outputs" / "evolution" / str(subject)))
+        work_dir = Path(output_hint or (DDR_DIR / "outputs" / "evolution" / str(subject))).resolve()
         work_dir.mkdir(parents=True, exist_ok=True)
-        log_dir = Path(self.log_dir) if self.log_dir else work_dir / "logs"
+        if self.skip_generation:
+            log_dir = Path(self.log_dir).resolve() if self.log_dir else work_dir / "logs"
+            run_dir = Path(mkdtemp(prefix="run-", dir=work_dir))
+        else:
+            # run_agent.py skips every entity that already has a log directory,
+            # so a log directory shared by two subjects would hand the later
+            # subject the earlier one's logs. Generate into a fresh directory.
+            log_root = Path(self.log_dir).resolve() if self.log_dir else work_dir
+            log_root.mkdir(parents=True, exist_ok=True)
+            run_dir = Path(mkdtemp(prefix="run-", dir=log_root))
+            log_dir = run_dir / "logs"
 
         if not self.skip_generation:
             gen_cmd = [
@@ -69,7 +80,7 @@ class DDREvolutionAdapter:
                     f"(exit {completed.returncode}): {completed.stderr[-500:]}"
                 )
 
-        result_file = work_dir / f"{self.scenario}_{subject}_evaluation_result.json"
+        result_file = run_dir / f"{self.scenario}_{subject}_evaluation_result.json"
         eval_cmd = [
             self.python, str(DDR_DIR / "run_evaluation.py"),
             "--scenario", self.scenario,
