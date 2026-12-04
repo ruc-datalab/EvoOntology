@@ -110,7 +110,9 @@ def test_single_evidence_id_string_is_one_reference():
     relation = Relation.from_dict({"id": "r1", "source": "t1", "target": "t2", "evidence": "e1"})
     constraint = Constraint.from_dict({"id": "c1", "target": "t1", "evidence": "e1"})
     by_refs = Mapping.from_dict({"id": "m1", "term_id": "t1", "evidence_refs": "e1"})
-    by_validation = Mapping.from_dict({"id": "m2", "term_id": "t1", "validation": {"evidence": "e1"}})
+    by_validation = Mapping.from_dict(
+        {"id": "m2", "term_id": "t1", "validation": {"evidence": "e1"}}
+    )
     by_evidence = Mapping.from_dict({"id": "m3", "term_id": "t1", "evidence": "e1"})
 
     for record in (term, relation, constraint, by_refs, by_validation, by_evidence):
