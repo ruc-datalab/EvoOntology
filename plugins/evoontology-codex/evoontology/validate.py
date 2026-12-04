@@ -12,6 +12,7 @@ import argparse
 import json
 from typing import Any, Dict, List
 
+from evoontology.ontology.models import ref_list
 from evoontology.ontology.store import VERSION_FILES, SemanticStore
 from evoontology.workspace import PathLike, resolve_workspace, validate_path_component
 
@@ -106,10 +107,8 @@ def validate(
         refs = field_value
         if isinstance(refs, dict):
             refs = refs.get("source_refs", [])
-        if not isinstance(refs, list):
-            return
-        for ref in refs:
-            if str(ref) not in allowed:
+        for ref in ref_list(refs):
+            if ref not in allowed:
                 errors.append(f"{label}: unresolved evidence ref {ref!r}")
 
     for obj_id, item in raw.get("terms.json", {}).items():
@@ -121,13 +120,13 @@ def validate(
                 errors.append(f"relation {obj_id}: unresolved {end} {ref!r}")
         _check_refs(item.get("evidence"), label=f"relation {obj_id}", allowed=evidence_ids)
     def _mapping_evidence(item: dict):
-        refs = item.get("evidence_refs", [])
+        refs = ref_list(item.get("evidence_refs", []))
         if refs:
             return refs
         validation = item.get("validation", {})
         if isinstance(validation, dict):
-            val_evidence = validation.get("evidence", [])
-            if isinstance(val_evidence, list) and val_evidence:
+            val_evidence = ref_list(validation.get("evidence", []))
+            if val_evidence:
                 return val_evidence
         return item.get("evidence", [])
 

@@ -12,26 +12,38 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List
 
 
-def _evidence_refs(data: Dict[str, Any]) -> List[str]:
-    """Return evidence ids from a dict or list ``evidence`` field."""
-    raw = data.get("evidence", [])
-    if isinstance(raw, dict):
-        return [str(e) for e in raw.get("source_refs", [])]
+def ref_list(raw: Any) -> List[str]:
+    """Return evidence ids from a list of ids or a single id string.
+
+    ``ontology-schema.md`` shows a single reference as a bare value
+    (``evidence: evidence_iga_range_validation``), so a non-empty string is
+    one id rather than a sequence of characters.
+    """
+    if isinstance(raw, str):
+        return [raw] if raw.strip() else []
     if isinstance(raw, list):
         return [str(e) for e in raw]
     return []
 
 
+def _evidence_refs(data: Dict[str, Any]) -> List[str]:
+    """Return evidence ids from a dict, list, or single-id ``evidence`` field."""
+    raw = data.get("evidence", [])
+    if isinstance(raw, dict):
+        return ref_list(raw.get("source_refs", []))
+    return ref_list(raw)
+
+
 def _mapping_evidence_refs(data: Dict[str, Any]) -> List[str]:
     """Return mapping evidence ids from ``evidence_refs`` / ``validation.evidence`` / ``evidence``."""
-    refs = data.get("evidence_refs", [])
+    refs = ref_list(data.get("evidence_refs", []))
     if refs:
-        return [str(e) for e in refs]
+        return refs
     validation = data.get("validation", {})
     if isinstance(validation, dict):
-        val_evidence = validation.get("evidence", [])
-        if isinstance(val_evidence, list) and val_evidence:
-            return [str(e) for e in val_evidence]
+        val_evidence = ref_list(validation.get("evidence", []))
+        if val_evidence:
+            return val_evidence
     return _evidence_refs(data)
 
 
