@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -109,7 +110,11 @@ class AutonomousDataAgent:
 
     async def start_autonomous_session(self, task: str) -> AutonomousSession:
         """Start a new autonomous exploration session"""
-        session_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        # The session id doubles as the trajectory task id, and every entity of
+        # a parallel batch writes into the same workspace. A timestamp alone
+        # repeats for sessions started in the same second, so one trajectory
+        # would replace the other.
+        session_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
 
         # Initialize session statistics
         self.session_stats['start_time'] = datetime.now().isoformat()

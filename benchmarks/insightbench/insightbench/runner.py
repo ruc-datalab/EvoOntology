@@ -261,6 +261,9 @@ class BatchRunner:
 
             store_path = self.agent_config.get("semantic_store_path")
             if store_path:
+                ontology_version = str(
+                    semantic_trace.get("semantic_version") or "unknown"
+                )
                 semantic_calls = [
                     {
                         "tool": event.get("type", ""),
@@ -272,10 +275,14 @@ class BatchRunner:
                     }
                     for event in semantic_trace.get("semantic_events", [])
                 ]
+                # Parent and Candidate evaluations run the same flags into the
+                # same workspace. Keying the trajectory by flag and version
+                # keeps one trajectory per version instead of letting the
+                # later run replace the earlier one.
                 TrajectoryStore(store_path).append({
-                    "task_id": f"flag_{flag_id}",
+                    "task_id": f"flag_{flag_id}_{ontology_version}",
                     "question": goal,
-                    "ontology_version": semantic_trace.get("semantic_version", "unknown"),
+                    "ontology_version": ontology_version,
                     "split": self.agent_config.get("split", ""),
                     "semantic_calls": semantic_calls,
                     "native_tool_calls": [],
