@@ -122,6 +122,33 @@ def test_sqlite_query_denies_mutations_and_attachments(workflow):
     assert result["result"]["rows"] == [[2]]
 
 
+def test_sqlite_query_completes_aggregates_over_large_tables(workflow):
+    database = workflow.status()["project"]["data_source"]
+    with sqlite3.connect(database) as connection:
+        connection.execute("create table laps (driver integer, ms integer)")
+        connection.executemany("insert into laps values (?,?)",
+                               ((i % 20, 1000 + i % 7) for i in range(300_000)))
+    q = workflow.prepare(questions=[{"question": "Average lap time?"}])["questions"][0]
+    task = workflow.start_task(q["id"])
+    result = workflow.execute_query(task["task_id"], "select count(*), sum(ms) from laps", "sum")
+    assert result["status"] == "ok", result
+    expected = sum(1000 + i % 7 for i in range(300_000))
+    assert result["result"]["rows"] == [[300_000, expected]]
+
+
+def test_sqlite_query_stops_at_the_time_limit(workflow, monkeypatch):
+    import evoontology.workflow as workflow_module
+
+    monkeypatch.setattr(workflow_module, "QUERY_TIMEOUT_SECONDS", 0.2)
+    q = workflow.prepare(questions=[{"question": "Runaway?"}])["questions"][0]
+    task = workflow.start_task(q["id"])
+    runaway = ("with recursive c(x) as (select 1 union all select x + 1 from c) "
+               "select count(*) from c")
+    result = workflow.execute_query(task["task_id"], runaway, "runaway")
+    assert result["status"] == "error"
+    assert "time limit" in result["result"]["error"]
+
+
 def test_cannot_finish_an_unexecuted_task(workflow):
     q = workflow.prepare(questions=[{"question": "Revenue?"}])["questions"][0]
     task = workflow.start_task(q["id"])
