@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import time
 import unicodedata
 import uuid
 from pathlib import Path
@@ -19,6 +20,11 @@ from typing import Any
 from .ontology.store import SemanticStore
 from .trajectory.trajectory import TrajectoryStore, now_iso, truncate_result
 from .workspace import load_project, resolve_workspace, save_project
+
+# Wall-clock limit for one execute_query call. SQLite has no per-statement
+# timeout, so the progress handler checks this deadline while the query runs.
+QUERY_TIMEOUT_SECONDS = 30.0
+_PROGRESS_INTERVAL = 1000
 
 
 def read_json(path: Path, default=None):
@@ -278,12 +284,16 @@ class ProjectWorkflow:
                 return sqlite3.SQLITE_DENY
             return sqlite3.SQLITE_OK if action in allowed else sqlite3.SQLITE_DENY
         connection.set_authorizer(authorize)
-        calls = 0
+        # Bound the query by elapsed time, not by a fixed number of VM steps:
+        # a step budget also stops plain aggregates over a few hundred
+        # thousand rows that finish in well under a second.
+        deadline = time.monotonic() + QUERY_TIMEOUT_SECONDS
+        timed_out = False
         def progress():
-            nonlocal calls
-            calls += 1
-            return int(calls > 1000)
-        connection.set_progress_handler(progress, 1000)
+            nonlocal timed_out
+            timed_out = time.monotonic() > deadline
+            return int(timed_out)
+        connection.set_progress_handler(progress, _PROGRESS_INTERVAL)
         try:
             cursor = connection.execute(query)
             rows = cursor.fetchmany(101)
@@ -293,7 +303,11 @@ class ProjectWorkflow:
                       "truncated": len(rows) > 100}
             error = False
         except sqlite3.Error as exc:
-            result = {"error": str(exc)}
+            message = str(exc)
+            if timed_out:
+                message = (f"query stopped after the {QUERY_TIMEOUT_SECONDS:g} s time limit "
+                           f"for execute_ontology_query ({message})")
+            result = {"error": message}
             error = True
         finally:
             connection.close()
