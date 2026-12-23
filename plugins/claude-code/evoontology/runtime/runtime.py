@@ -42,11 +42,21 @@ def _tokens(text: str) -> set:
 
 
 def _has_contradictory_tokens(query_tokens: set, concept_tokens: set) -> bool:
-    """Reject concepts whose categorical qualifier contradicts the query."""
+    """Reject concepts whose categorical qualifier contradicts the query.
+
+    A qualifier only contradicts when the query asks for one side and the
+    concept carries only the other. A query that names both sides ("male to
+    female") or a concept that covers both ("male or female") is not a
+    contradiction.
+    """
     pairs = (("monthly", "weekly"), ("weekly", "monthly"),
              ("male", "female"), ("female", "male"),
              ("before", "after"), ("after", "before"))
-    return any(q in query_tokens and c in concept_tokens for q, c in pairs)
+    return any(
+        q in query_tokens and c not in query_tokens
+        and c in concept_tokens and q not in concept_tokens
+        for q, c in pairs
+    )
 
 
 def _is_active(item: Any) -> bool:

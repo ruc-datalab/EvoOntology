@@ -281,3 +281,56 @@ def test_resolve_returns_mapping_targeted_constraints(tmp_path):
     targets = {c["id"]: c.get("target") for c in result.get("constraints", [])}
     assert targets == {"c_term": "t1", "c_map": "m1"}
     assert [e["id"] for e in result.get("evidence", [])] == ["e_map"]
+
+
+def _gendered_patient_layer(tmp_path):
+    records = {
+        "terms": [
+            {"id": "male_patient", "name": "male patient", "definition": "patient whose SEX is M"},
+            {"id": "female_patient", "name": "female patient", "definition": "patient whose SEX is F"},
+            {"id": "patient", "name": "patient", "definition": "a person in the Patient table"},
+        ],
+        "mappings": [],
+        "relations": [],
+        "constraints": [],
+        "evidence": [],
+    }
+    ensure_workspace(str(tmp_path))
+    SemanticStore.save_version(str(tmp_path), "ontology_v0", records)
+    SemanticStore.set_active(str(tmp_path), "ontology_v0")
+    return SemanticLayer.load(str(tmp_path))
+
+
+def test_browse_keeps_both_qualifiers_a_query_asks_for(tmp_path):
+    layer = _gendered_patient_layer(tmp_path)
+
+    result = layer.browse(query="ratio of male to female patients", kind="term")
+
+    ids = {item["id"] for item in result["items"]}
+    assert {"male_patient", "female_patient"} <= ids
+
+
+def test_browse_still_drops_the_opposite_qualifier(tmp_path):
+    layer = _gendered_patient_layer(tmp_path)
+
+    ids = [item["id"] for item in layer.browse(query="female patients", kind="term")["items"]]
+
+    assert "female_patient" in ids
+    assert "male_patient" not in ids
+
+
+def test_browse_keeps_a_concept_that_carries_both_qualifiers(tmp_path):
+    records = {
+        "terms": [{"id": "gender", "name": "patient gender", "definition": "male or female"}],
+        "mappings": [],
+        "relations": [],
+        "constraints": [],
+        "evidence": [],
+    }
+    ensure_workspace(str(tmp_path))
+    SemanticStore.save_version(str(tmp_path), "ontology_v0", records)
+    SemanticStore.set_active(str(tmp_path), "ontology_v0")
+
+    result = SemanticLayer.load(str(tmp_path)).browse(query="male patients", kind="term")
+
+    assert [item["id"] for item in result["items"]] == ["gender"]
