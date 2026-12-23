@@ -298,3 +298,53 @@ def test_browser_failure_reports_html_without_claiming_opened(workflow, monkeypa
     assert not result["opened_in_browser"]
     assert result["warning"]
     assert result["html_path"]
+
+
+def _save_wide_ontology(workflow):
+    names = ["revenue", "cost", "margin", "discount", "refund"]
+    records = {
+        "terms": [{"id": f"t_{n}", "name": n, "aliases": [f"total {n}", f"{n} amount"],
+                   "definition": f"Recorded {n} per sale, before returns and adjustments",
+                   "evidence": [f"e_{n}"]} for n in names],
+        "mappings": [{"id": f"m_{n}", "term_id": f"t_{n}", "table": "sales", "column": n,
+                      "aggregation_semantics": f"sum of {n}", "grain": "sale",
+                      "evidence_refs": [f"e_{n}"]} for n in names],
+        "relations": [], "constraints": [],
+        "evidence": [{"id": f"e_{n}", "source": "sales.sqlite",
+                      "query": f"SELECT region, SUM({n}) FROM sales GROUP BY region",
+                      "result": "East=12; West=8", "validation_method": "value check"}
+                     for n in names],
+    }
+    SemanticStore.save_version(workflow.root, "ontology_v0", records)
+    return names
+
+
+def test_trajectory_keeps_complete_semantic_results(workflow):
+    names = _save_wide_ontology(workflow)
+    q = workflow.prepare(questions=[{"question": "Margin by region?"}])["questions"][0]
+    task = workflow.start_task(q["id"])
+    live = workflow.resolve_task(task["task_id"], names)
+    assert len(str(live)) > 2000
+    workflow.execute_query(task["task_id"], "select region from sales", "q1")
+    workflow.finish_task(task["task_id"], "East")
+
+    trajectory = json.loads(
+        (workflow.root / "trajectories" / f"{task['task_id']}.json").read_text(encoding="utf-8"))
+    call = trajectory["semantic_calls"][0]
+    assert call["result"] == live
+    assert call["result_truncated"] is False
+
+
+def test_recorded_semantic_event_keeps_result_but_native_output_is_bounded(workflow):
+    q = workflow.prepare(questions=[{"question": "Revenue?"}])["questions"][0]
+    task = workflow.start_task(q["id"])
+    browse = {"status": "ok", "items": [{"id": f"t{i}", "name": "x" * 400} for i in range(6)]}
+    workflow.record_event(task["task_id"], "browse_semantics", {"query": "x"}, browse, "s1")
+    workflow.record_event(task["task_id"], "warehouse_query", {"sql": "select"}, "row\n" * 500, "n1")
+
+    stored = json.loads((workflow.root / "tasks" / f"{task['task_id']}.json").read_text(encoding="utf-8"))
+    assert stored["semantic_calls"][0]["result"] == browse
+    assert stored["native_tool_calls"][0]["result_truncated"] is True
+    # A retry of the same semantic event is still recognized as the same event.
+    retry = workflow.record_event(task["task_id"], "browse_semantics", {"query": "x"}, browse, "s1")
+    assert retry["status"] == "already_recorded"

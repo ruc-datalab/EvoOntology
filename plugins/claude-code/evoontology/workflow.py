@@ -211,15 +211,20 @@ class ProjectWorkflow:
             raise ValueError("Task is already finished")
         if not tool.strip() or not event_id.strip():
             raise ValueError("tool and event_id are required")
+        semantic = tool in {"browse_semantics", "resolve_semantics"}
+        # Semantic calls keep their complete result so diagnosis can see what
+        # matched; only native tool output is bounded (trajectory-format.md).
+        output = ({"result": result, "result_truncated": False} if semantic
+                  else truncate_result(result))
         event = {"event_id": event_id, "tool": tool, "input": arguments,
-                 **truncate_result(result), "error": error}
+                 **output, "error": error}
         prior = next((e for e in task["events"] if e["event_id"] == event_id), None)
         if prior:
             if prior != event:
                 raise ValueError("event_id already has a different result")
             return {"status": "already_recorded", "task_id": task_id}
         task["events"].append(event)
-        family = "semantic_calls" if tool in {"browse_semantics", "resolve_semantics"} else "native_tool_calls"
+        family = "semantic_calls" if semantic else "native_tool_calls"
         task[family].append(event)
         if error:
             task["errors"].append({"event_id": event_id, "tool": tool})
