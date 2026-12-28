@@ -65,6 +65,13 @@ def test_explicit_scope_keeps_the_id_of_a_resupplied_question(workflow):
     assert workflow.start_task("rev")["question_id"] == "rev"
 
 
+def test_explicit_scope_can_replace_a_rolling_question_id(workflow):
+    workflow.prepare(questions=[{"id": "old", "question": "Revenue?"}])
+    workflow.prepare(questions=[{"id": "new", "question": "Revenue"}], supplied_only=True)
+    assert workflow.status()["question_count"] == 1
+    assert [q["id"] for q in workflow.prepare()["questions"]] == ["new"]
+
+
 def test_fixed_split_uses_the_registered_id_for_a_stored_question(workflow):
     workflow.prepare(questions=["Total revenue?"])
     project = workflow.status()["project"]
@@ -96,6 +103,50 @@ def test_fixed_split_integer_ids_stay_in_the_workload(workflow):
     again = workflow.prepare()
     assert sorted(q["id"] for q in again["questions"]) == ["0", "1"]
     assert again["status"] == "ready"
+
+
+def test_fixed_split_keeps_same_text_questions_and_their_sources_separate(workflow):
+    project = workflow.status()["project"]
+    project.update(mode="fixed_split", boundary={"construction_question_ids": [0, 1]})
+    workflow.configure(project, replace=True)
+    first = {"id": 0, "question": "Revenue?", "source_ref": "row-0"}
+    second = {"id": 1, "question": "Revenue?", "source_ref": "row-1"}
+
+    result = workflow.prepare(questions=[first, second])
+    assert result["counts"]["user"] == 2
+    retry = workflow.prepare(questions=[second], supplied_only=True)
+    assert [q["id"] for q in retry["questions"]] == ["1"]
+
+    saved = workflow.prepare()["questions"]
+    assert {q["id"]: [p["source_ref"] for p in q["provenance"]] for q in saved} == {
+        "0": ["row-0"], "1": ["row-1"],
+    }
+    for qid in ("0", "1"):
+        assert workflow.start_task(qid)["question_id"] == qid
+
+
+def test_fixed_split_import_by_id_survives_scoped_prepare(workflow):
+    project = workflow.status()["project"]
+    project.update(mode="fixed_split", boundary={"construction_question_ids": ["a", "b"]})
+    workflow.configure(project, replace=True)
+    workflow.prepare(questions=[{"id": "a", "question": "Revenue?"}])
+    workflow.prepare(questions=[{"id": "b", "question": " revenue "}], supplied_only=True)
+    assert {q["id"] for q in workflow.prepare()["questions"]} == {"a", "b"}
+
+    with pytest.raises(ValueError, match="different text"):
+        workflow.prepare(questions=[{"id": "a", "question": "Margin?"}])
+
+
+def test_rolling_dedup_does_not_delete_fixed_split_rows(workflow):
+    rolling = workflow.status()["project"]
+    fixed = {**rolling, "mode": "fixed_split", "boundary": {"construction_question_ids": ["a", "b"]}}
+    workflow.configure(fixed, replace=True)
+    workflow.prepare(questions=[{"id": qid, "question": "Revenue?"} for qid in ("a", "b")])
+
+    workflow.configure(rolling, replace=True)
+    assert len(workflow.prepare(questions=["Revenue"])["questions"]) == 1
+    workflow.configure(fixed, replace=True)
+    assert {q["id"] for q in workflow.prepare()["questions"]} == {"a", "b"}
 
 
 def test_real_sqlite_execution_recording_and_idempotence(workflow):

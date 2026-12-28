@@ -107,8 +107,14 @@ class ProjectWorkflow:
                                         "topics": t.get("topics", [])},
                                        "generated" if t.get("origin") == "generated" else "history"))
             candidates += [(q, "generated") for q in generated or []]
-        merged = {question_key(q["question"]): q for q in existing}
-        stored_by_key = {question_key(q["question"]): q for q in stored}
+
+        def workload_key(q):
+            # Distinct benchmark rows can ask the same question. Rolling
+            # workloads still merge equivalent text across origins.
+            return question_key(q["question"]), str(q["id"]) if fixed else None
+
+        merged = {workload_key(q): q for q in existing}
+        stored_by_key = {workload_key(q): q for q in stored}
         priority = {"user": 0, "history": 1, "generated": 2}
         for raw, origin in candidates:
             if isinstance(raw, str):
@@ -123,15 +129,15 @@ class ProjectWorkflow:
                 continue
             if origin == "generated" and not raw.get("evidence_refs"):
                 raise ValueError("Generated questions require evidence_refs from inspected data metadata")
-            key = question_key(raw["question"])
-            if not key:
+            key = workload_key(raw)
+            text_key, _ = key
+            if not text_key:
                 raise ValueError("Question text contains no usable content")
             prior = merged.get(key)
             kept = stored_by_key.get(key)
             if prior is None and kept and (raw.get("id") in (None, "") or str(raw["id"]) == kept["id"]):
                 # A stored question excluded from this selection keeps its ID
-                # and provenance when it is supplied again. An explicit new ID
-                # (such as a registered fixed-split ID) still replaces it.
+                # and provenance when it is supplied again.
                 prior = merged[key] = {**kept, "provenance": list(kept["provenance"])}
             provenance = {"origin": origin, "source_ref": raw.get("source_ref", "current request"),
                           "evidence_refs": raw.get("evidence_refs", [])}
@@ -144,9 +150,9 @@ class ProjectWorkflow:
             raw_id = raw.get("id")
             # An explicit ID of 0 (BIRD question IDs start at 0) is still an ID.
             qid = (str(raw_id) if raw_id not in (None, "")
-                   else "q_" + hashlib.sha256(key.encode()).hexdigest()[:16])
+                   else "q_" + hashlib.sha256(text_key.encode()).hexdigest()[:16])
             safe_id(qid)
-            if any(q["id"] == qid and question_key(q["question"]) != key for q in stored):
+            if any(q["id"] == qid and question_key(q["question"]) != text_key for q in stored):
                 raise ValueError("Question ID already belongs to different text")
             if any(q["id"] == qid for q in merged.values()):
                 raise ValueError("Question ID already belongs to different text")
@@ -168,9 +174,15 @@ class ProjectWorkflow:
                 pool.remove(best)
                 selected.append(best)
                 covered.update(best["topics"])
-        # An explicit scope restriction affects this selection, not saved history.
-        catalog = {question_key(q["question"]): q for q in stored}
-        catalog.update({question_key(q["question"]): q for q in ordered})
+        # A rolling selection may collapse several saved benchmark rows.
+        # Persist by ID so selection alone cannot discard those rows.
+        catalog = {q["id"]: q for q in stored}
+        for q in ordered:
+            previous = stored_by_key.get(workload_key(q))
+            if previous and previous["id"] != q["id"]:
+                # A new explicit rolling ID replaces the old ID for this text.
+                del catalog[previous["id"]]
+            catalog[q["id"]] = q
         write_json(path, {"questions": other_sources + list(catalog.values()), "updated_at": now_iso()})
         return {"status": "ready" if selected else "needs_questions", "questions": selected,
                 "counts": {o: sum(q["origin"] == o for q in selected) for o in priority},
