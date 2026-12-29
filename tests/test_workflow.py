@@ -298,3 +298,47 @@ def test_browser_failure_reports_html_without_claiming_opened(workflow, monkeypa
     assert not result["opened_in_browser"]
     assert result["warning"]
     assert result["html_path"]
+
+
+def test_start_task_rechecks_current_fixed_split_without_erasing_saved_rows(workflow):
+    workflow.prepare(questions=[{"id": 0, "question": "Revenue?"},
+                                {"id": 1, "question": "Costs?"}])
+    rolling = workflow.status()["project"]
+    workflow.configure({**rolling, "mode": "fixed_split",
+                        "boundary": {"construction_question_ids": [0]}}, replace=True)
+    assert [q["id"] for q in workflow.prepare()["questions"]] == ["0"]
+    with pytest.raises(ValueError, match="construction boundary"):
+        workflow.start_task("1")
+    assert not workflow.status()["running_tasks"]
+    assert workflow.start_task("0")["question_id"] == "0"
+
+    workflow.configure(rolling, replace=True)
+    assert workflow.start_task("1")["question_id"] == "1"
+
+
+def test_annotate_rechecks_boundary_before_replacing_report(workflow):
+    workflow.prepare(questions=[{"id": "a", "question": "Revenue?"},
+                                {"id": "b", "question": "Costs?"}])
+    project = workflow.status()["project"]
+    project.update(mode="fixed_split", boundary={"construction_question_ids": ["a"]})
+    workflow.configure(project, replace=True)
+    links = [{"question_id": "a", "object_ids": ["t1"]}]
+    workflow.annotate("ontology_v0", "Original", [], links)
+    with pytest.raises(ValueError, match="construction boundary"):
+        workflow.annotate("ontology_v0", "New", [], links + [
+            {"question_id": "b", "object_ids": []}])
+    report = build_experience(workflow.root, "ontology_v0")
+    assert report["summary"] == "Original"
+    assert [q["id"] for q in report["questions"]] == ["a"]
+
+
+def test_empty_fixed_split_cannot_start_or_link_previously_saved_questions(workflow):
+    workflow.prepare(questions=[{"id": "a", "question": "Revenue?"}])
+    project = workflow.status()["project"]
+    project.update(mode="fixed_split", boundary={"construction_question_ids": []})
+    workflow.configure(project, replace=True)
+    with pytest.raises(ValueError, match="construction boundary"):
+        workflow.start_task("a")
+    with pytest.raises(ValueError, match="construction boundary"):
+        workflow.annotate("ontology_v0", "", [], [{"question_id": "a", "object_ids": []}])
+    assert workflow.annotate("ontology_v0", "", [], [])["questions"] == []
