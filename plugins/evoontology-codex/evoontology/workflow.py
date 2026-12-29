@@ -48,6 +48,11 @@ def question_key(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split()).rstrip("?？。.!！")
 
 
+def _construction_ids(project: dict) -> set[str]:
+    """Stored IDs are strings, but fixed-split registrations may be integers."""
+    return {str(i) for i in project["boundary"].get("construction_question_ids", [])}
+
+
 class ProjectWorkflow:
     def __init__(self, workspace):
         self.root = resolve_workspace(workspace)
@@ -83,8 +88,7 @@ class ProjectWorkflow:
         if fixed:
             # Imported fixed-split IDs must be explicitly enumerated at setup.
             # Do not discover history or synthesize tasks across a benchmark boundary.
-            # Stored question IDs are strings; registered IDs may be integers.
-            allowed = {str(i) for i in project["boundary"].get("construction_question_ids", [])}
+            allowed = _construction_ids(project)
             if candidates and not allowed:
                 raise ValueError("Register boundary.construction_question_ids before importing fixed-split questions")
             for q, _ in candidates:
@@ -188,6 +192,9 @@ class ProjectWorkflow:
             raise ValueError("Unknown question_id; prepare the workload first")
         if source_key(question["data_source"]) != source_key(project["data_source"]):
             raise ValueError("Question belongs to a different data source")
+        # Reconfiguration can narrow the split without deleting saved questions.
+        if project["mode"] == "fixed_split" and question_id not in _construction_ids(project):
+            raise ValueError("Question is outside the registered construction boundary")
         if version == "active":
             version = SemanticStore.active_version(self.root)
         safe_id(version)
@@ -320,8 +327,13 @@ class ProjectWorkflow:
         questions = read_json(self.root / "workload" / "questions.json", {"questions": []})["questions"]
         if links:
             # Other data sources' questions stay saved and may share an ID.
-            source = source_key(load_project(self.root)["data_source"])
+            project = load_project(self.root)
+            source = source_key(project["data_source"])
             questions = [q for q in questions if source_key(q.get("data_source")) == source]
+            if project["mode"] == "fixed_split":
+                allowed = _construction_ids(project)
+                if any(link.get("question_id") not in allowed for link in links):
+                    raise ValueError("Linked question is outside the registered construction boundary")
         question_ids = {q["id"] for q in questions}
         for link in links:
             if link.get("question_id") not in question_ids:
