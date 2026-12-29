@@ -122,6 +122,14 @@ running ──预算耗尽/用户中断/数据缺失/评估不可靠──▶ in
    的来源记录并验证路径仍有效，仅当来源新增、失效或范围变化时重新确认。找不到轨迹时，
    先跑 Parent baseline，再据评测结果、错误和反例开始诊断。
 
+需要固定有标准答案的独立验收集时，在启动运行的 `start_evolution_run` 或 `EvolutionSession.start_run` 中传入以下 `acceptance` 参数。
+
+```json
+{"protocol": "ground_truth", "case_ids": ["target", "control"]}
+```
+
+每轮的 `gate_input.case_ids` 都必须完整覆盖这组案例，恢复运行后仍然生效。顺序可以改变，两组分数须与上报顺序一致。案例 ID 必须是非空白字符串或整数。去除两端空白后不能重复，`0` 和 `"0"` 表示同一案例。省略 `case_ids` 时沿用原行为。此检查只核对案例集合，调用方仍须保证案例独立并核验分数。
+
 ### 循环内
 
 - 诊断 → 归因 → 补丁：沿 **Content / Tool / Schema** 三个维度选择主要机制，一个

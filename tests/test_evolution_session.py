@@ -151,6 +151,72 @@ def test_publication_refuses_missing_or_failed_gate(tmp_path):
     assert session.status == "running"
 
 
+def _gate_with_cases(session, case_ids):
+    session.record_evaluation("candidate", {"metrics": {}, "gate_input": {
+        "protocol": "ground_truth", "case_ids": case_ids,
+        "parent_scores": [0] * len(case_ids), "candidate_scores": [1] * len(case_ids),
+        "unacceptable_regressions": False,
+    }}, role="candidate")
+
+
+@pytest.mark.parametrize("reported", [
+    ["target"], ["target", "different"], ["target", "control", "extra"], "ab",
+])
+def test_pinned_cases_reject_changed_coverage_before_publication(tmp_path, reported):
+    ws = _setup(tmp_path)
+    session = EvolutionSession(str(ws))
+    session.start_run("ontology_v0", acceptance={
+        "protocol": "ground_truth", "case_ids": ["target", "control"],
+    })
+    session.begin_round("h", "candidate")
+    SemanticStore.save_version(str(ws), "candidate", _candidate())
+    _gate_with_cases(session, reported)
+
+    resumed = EvolutionSession(str(ws))
+    resumed.resume()
+    with pytest.raises(EvolutionError, match="case_ids"):
+        resumed.accept()
+    assert resumed.status == "running"
+    assert SemanticStore.active_version(str(ws)) == "ontology_v0"
+    assert not (ws / "versions" / "ontology_v1").exists()
+    assert not (ws / "state.json").exists()
+
+    _gate_with_cases(resumed, ["control", "target"])
+    assert resumed.accept() == "ontology_v1"
+
+
+@pytest.mark.parametrize("ids", [[], "ab", ["a", "a"], [" "], [None], [False], [0, "0"], [{}]])
+def test_invalid_pinned_ids_do_not_start_a_run(tmp_path, ids):
+    session = EvolutionSession(str(_setup(tmp_path)))
+    with pytest.raises(ValueError, match="case_ids"):
+        session.start_run("ontology_v0", acceptance={"protocol": "ground_truth", "case_ids": ids})
+    assert session.latest_run() is None
+
+
+def test_case_ids_require_a_ground_truth_protocol(tmp_path):
+    session = EvolutionSession(str(_setup(tmp_path)))
+    with pytest.raises(ValueError, match="ground_truth"):
+        session.start_run("ontology_v0", acceptance={"protocol": "llm_judge", "case_ids": ["x"]})
+
+
+def test_case_ids_are_frozen_across_caller_mutations_and_resume(tmp_path):
+    ws = _setup(tmp_path)
+    session = EvolutionSession(str(ws))
+    plan = {"protocol": "ground_truth", "case_ids": [0, 1]}
+    started = session.start_run("ontology_v0", acceptance=plan)
+    plan["case_ids"].clear()
+    started["acceptance"]["case_ids"].append(2)
+    session.run["acceptance"]["case_ids"].append(3)
+    session.begin_round("h", "candidate")
+    SemanticStore.save_version(str(ws), "candidate", _candidate())
+    resumed = EvolutionSession(str(ws))
+    snapshot = resumed.resume()
+    assert snapshot["acceptance"]["case_ids"] == [0, 1]
+    snapshot["acceptance"]["case_ids"].clear()
+    _gate_with_cases(resumed, ["1", "0"])
+    assert resumed.accept() == "ontology_v1"
+
+
 def test_accept_publishes_and_advances_checkpoint(tmp_path):
     ws = _setup(tmp_path)
     session = EvolutionSession(str(ws))
