@@ -21,14 +21,17 @@ Persisted under ``<workspace>/evolution/<run_id>/``:
 from __future__ import annotations
 
 import json
-import re
 import math
+import re
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..evaluation.evaluation import EvaluationGate
 from ..ontology.store import SemanticStore
 from ..trigger.trigger import EvolutionTrigger
+from ..validate import validate
 from ..workspace import (
     PathLike,
     ensure_workspace,
@@ -37,8 +40,6 @@ from ..workspace import (
     validate_path_component,
 )
 from .adapter import normalize_result
-from ..evaluation.evaluation import EvaluationGate
-from ..validate import validate
 
 RUNNING = "running"
 ACCEPTED = "accepted"
@@ -91,6 +92,20 @@ def _read_json(path: Path) -> Dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _case_id_set(values: Any) -> set[str]:
+    """Compare numeric IDs and their string forms consistently across adapters."""
+    if not isinstance(values, list) or not values:
+        raise ValueError("case_ids must be a nonempty list")
+    ids = set()
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).strip():
+            raise ValueError("case_ids must contain nonblank strings or integers")
+        ids.add(str(value).strip())
+    if len(ids) != len(values):
+        raise ValueError("case_ids must be unique")
+    return ids
+
+
 class EvolutionSession:
     """State, budget, and publication control for a single evolution run."""
 
@@ -118,6 +133,10 @@ class EvolutionSession:
         Budget priority: explicit ``max_rounds`` > optional project setting >
         default 8. The caller (Skill) must have confirmed the budget with the
         user before invoking this.
+
+        To freeze the ground-truth panel, pass e.g. ``acceptance={
+        "protocol": "ground_truth", "case_ids": ["target", "control"]}``.
+        The gate must cover exactly those cases in any order on every round.
         """
         if not str(parent_version or "").strip():
             raise ValueError("parent_version is required")
@@ -128,6 +147,11 @@ class EvolutionSession:
                 f"Run {running['run_id']} is still running; resume it instead"
             )
 
+        if acceptance is not None and "case_ids" in acceptance:
+            if acceptance.get("protocol") != "ground_truth":
+                raise ValueError("acceptance.case_ids requires the ground_truth protocol")
+            _case_id_set(acceptance["case_ids"])
+
         run_number = self._next_run_number()
         run_id = f"run_{run_number}"
         run = {
@@ -136,7 +160,7 @@ class EvolutionSession:
             "status": RUNNING,
             "parent_version": parent_version,
             "adapter": str(adapter or ""),
-            "acceptance": acceptance or {},
+            "acceptance": deepcopy(acceptance or {}),
             "budget": self._resolve_budget(max_rounds),
             "min_rejects_before_incomplete": self._resolve_min_rejects(),
             "round": 0,
@@ -150,7 +174,7 @@ class EvolutionSession:
         self._run_dir_for(run_id).mkdir(parents=True, exist_ok=True)
         self._run = run
         self._save_run()
-        return dict(run)
+        return deepcopy(run)
 
     def resume(self, run_id: Optional[str] = None) -> Dict[str, Any]:
         """Resume a running run, reusing its confirmed budget.
@@ -167,7 +191,7 @@ class EvolutionSession:
                 f"{run.get('status')!r}; start a new run instead"
             )
         self._run = run
-        return dict(run)
+        return deepcopy(run)
 
     def latest_run(self) -> Optional[Dict[str, Any]]:
         """Return the most recent run record, or None when no run exists."""
@@ -195,7 +219,7 @@ class EvolutionSession:
                 "Run is still running; accept a Candidate or mark the run "
                 "incomplete before finalizing"
             )
-        return dict(run)
+        return deepcopy(run)
 
     # ---- rounds --------------------------------------------------------------
 
@@ -316,7 +340,7 @@ class EvolutionSession:
             )
         run["budget"]["max_rounds"] = new_budget
         self._save_run()
-        return dict(run)
+        return deepcopy(run)
 
     # ---- evaluations ---------------------------------------------------------
 
@@ -465,13 +489,20 @@ class EvolutionSession:
         if supplied.get("unacceptable_regressions") is not False:
             raise EvolutionError("Evaluation must explicitly rule out unacceptable regressions")
         protocol = supplied.get("protocol")
-        expected = run.get("acceptance", {}).get("protocol")
+        acceptance = run.get("acceptance", {})
+        expected = acceptance.get("protocol")
         if expected and protocol != expected:
             raise EvolutionError("Gate protocol differs from the frozen acceptance protocol")
         if protocol == "ground_truth":
             parent = supplied.get("parent_scores", [])
             candidate = supplied.get("candidate_scores", [])
             cases = supplied.get("case_ids", [])
+            if "case_ids" in acceptance:
+                try:
+                    if _case_id_set(cases) != _case_id_set(acceptance["case_ids"]):
+                        raise EvolutionError("Gate case_ids differ from the frozen acceptance case_ids")
+                except ValueError as exc:
+                    raise EvolutionError(str(exc)) from exc
             if not parent or len(parent) != len(candidate) or len(cases) != len(parent) or len(set(cases)) != len(cases):
                 raise EvolutionError("Gate needs paired scores with unique matching case_ids")
             if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in parent + candidate):
@@ -522,13 +553,13 @@ class EvolutionSession:
         run["status"] = INCOMPLETE
         run["end_reason"] = normalized_reason
         self._save_run()
-        return dict(run)
+        return deepcopy(run)
 
     # ---- accessors ---------------------------------------------------------------
 
     @property
     def run(self) -> Dict[str, Any]:
-        return dict(self._require_run())
+        return deepcopy(self._require_run())
 
     @property
     def run_id(self) -> str:

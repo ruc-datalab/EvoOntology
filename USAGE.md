@@ -100,6 +100,14 @@ running ──budget exhausted / user interruption / missing data / unreliable e
 3. **Confirm the budget**: explain the planned number of rounds, eight by default, and freeze it in `run.json` after confirmation. A resumed run retains its confirmed budget. Extending an exhausted budget requires confirmation again.
 4. **Confirm trajectory sources**: if a source or scope is unresolved, explain each source's path, content scope, time range, and purpose, then write the confirmed selection to `run_N/trajectory-sources.json`. A new run reuses the latest source record by default and verifies that paths remain valid; reconfirm only when sources are added, become invalid, or change scope. If no trajectory is available, run the Parent baseline first and diagnose from its evaluation results, errors, and counterexamples.
 
+To pin an independent ground-truth panel, pass `acceptance` to `start_evolution_run` or `EvolutionSession.start_run` when starting the run.
+
+```json
+{"protocol": "ground_truth", "case_ids": ["target", "control"]}
+```
+
+Each round's `gate_input.case_ids` must then cover exactly this set, including after resume. Order may change as long as both score arrays follow the reported order. Use unique nonblank strings or integers. Surrounding whitespace is stripped and `0` and `"0"` identify the same case. Omit `case_ids` to keep the existing behavior. This checks coverage only. The caller still selects independent cases and verifies scores.
+
 ### During the loop
 
 - Diagnose → attribute → patch: choose one primary mechanism across **Content / Tool / Schema**. Each Candidate tests one primary hypothesis; every change must trace to the target dimension and be reversible to the Parent.
